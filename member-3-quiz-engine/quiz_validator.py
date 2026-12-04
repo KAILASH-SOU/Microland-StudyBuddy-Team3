@@ -72,6 +72,12 @@ def _are_questions_too_similar(first: str, second: str) -> bool:
     return (overlap / union) >= 0.85
 
 
+def _strip_markdown_markers(text: str) -> str:
+    """Remove simple inline markdown markers (** __ `) for resilient quote matching."""
+    cleaned = text.replace("**", "").replace("__", "").replace("`", "")
+    return _normalize_spaces(cleaned)
+
+
 def _evidence_exists_in_note(source_evidence: str, note_text: str) -> bool:
     """Check that source_evidence is an exact quotation from note_text."""
     evidence = source_evidence.strip()
@@ -79,7 +85,10 @@ def _evidence_exists_in_note(source_evidence: str, note_text: str) -> bool:
         return False
     if evidence in note_text:
         return True
-    return _normalize_spaces(evidence) in _normalize_spaces(note_text)
+    if _normalize_spaces(evidence) in _normalize_spaces(note_text):
+        return True
+    stripped_evidence = _strip_markdown_markers(evidence)
+    return len(stripped_evidence) >= 5 and stripped_evidence in _strip_markdown_markers(note_text)
 
 
 def parse_quiz_json(quiz_data: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -106,29 +115,6 @@ def parse_quiz_json(quiz_data: Any) -> tuple[dict[str, Any] | None, str | None]:
         return None, "Invalid JSON response: top-level JSON must be an object."
 
     return parsed, None
-
-
-def parse_llm_quiz_response(raw_text: str) -> dict[str, Any]:
-    """Parse raw LLM text and detect INSUFFICIENT_SOURCE responses."""
-    parsed, error = parse_quiz_json(raw_text)
-    if error or parsed is None:
-        raise ValueError(error or "Invalid JSON response.")
-
-    if parsed.get("error") == "INSUFFICIENT_SOURCE":
-        return {
-            "insufficient_source": True,
-            "message": str(
-                parsed.get(
-                    "message",
-                    "The selected note does not contain enough information for the requested quiz.",
-                )
-            ).strip(),
-        }
-
-    if "questions" not in parsed or not isinstance(parsed["questions"], list):
-        raise ValueError("Invalid JSON response: 'questions' field must exist and be a list.")
-
-    return parsed
 
 
 def _check_single_question(
@@ -361,6 +347,61 @@ def validate_quiz_data(
         "is_valid": True,
         "quiz": validated_quiz,
         "errors": [],
+    }
+
+
+def validate_public_quiz_data(
+    quiz_payload: Any,
+    expected_count: int,
+    expected_type: str,
+) -> dict[str, Any] | None:
+    """Validate sanitized public questions returned by FastAPI without duplicating option rules."""
+    if not isinstance(quiz_payload, dict):
+        return None
+    raw_questions = quiz_payload.get("questions")
+    if not isinstance(raw_questions, list) or len(raw_questions) != expected_count or len(raw_questions) == 0:
+        return None
+
+    seen_ids: set[str] = set()
+    cleaned_questions: list[dict[str, Any]] = []
+    for raw_q in raw_questions:
+        if not isinstance(raw_q, dict):
+            return None
+        q_id = str(raw_q.get("question_id") or "").strip()
+        q_text = str(raw_q.get("question") or "").strip()
+        topic = str(raw_q.get("topic") or "").strip()
+        q_type = str(raw_q.get("question_type") or "").strip().lower()
+        options = raw_q.get("options")
+        if not q_id or q_id in seen_ids or not q_text or not topic:
+            return None
+        if q_type not in VALID_QUESTION_TYPES:
+            return None
+        if expected_type != "mixed" and q_type != expected_type:
+            return None
+        if not isinstance(options, list):
+            return None
+        clean_opts = [str(o).strip() for o in options if str(o).strip()]
+        if q_type == "mcq" and (len(clean_opts) != 4 or len({o.lower() for o in clean_opts}) != 4):
+            return None
+        if q_type == "true_false" and clean_opts != ["True", "False"]:
+            return None
+        seen_ids.add(q_id)
+        cleaned_questions.append(
+            {
+                "question_id": q_id,
+                "question": q_text,
+                "question_type": q_type,
+                "options": clean_opts,
+                "topic": topic,
+                "difficulty": str(raw_q.get("difficulty") or "medium").strip().lower(),
+            }
+        )
+
+    return {
+        "quiz_id": str(quiz_payload.get("quiz_id") or "quiz-1"),
+        "note_id": str(quiz_payload.get("note_id") or "note-1"),
+        "settings": dict(quiz_payload.get("settings") or {}),
+        "questions": cleaned_questions,
     }
 
 

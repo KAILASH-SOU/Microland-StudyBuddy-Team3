@@ -27,3 +27,7 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Runtime app state
+member-5-progress-dashboard/backend/attempts.json
+*.db

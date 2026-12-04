@@ -1,4 +1,4 @@
-"""FastAPI router and standalone app for Member 3: Quiz Generation & Grading."""
+"""FastAPI router and standalone app for Member 3: Quiz Generation, Grading & Results Handoff."""
 
 from __future__ import annotations
 
@@ -15,23 +15,24 @@ if __package__ in (None, ""):
     _MODULE_DIR = Path(__file__).resolve().parent
     if str(_MODULE_DIR) not in sys.path:
         sys.path.insert(0, str(_MODULE_DIR))
-    from llm_client import has_gemini_api_key
+    from llm_client import has_llm_api_key
     from models import GenerateQuizRequest, GradeQuizRequest
     from quiz_generator import generate_quiz
-    from quiz_grader import build_quiz_attempt
+    from quiz_grader import build_quiz_attempt, persist_attempt
 else:
-    from .llm_client import has_gemini_api_key
+    from .llm_client import has_llm_api_key
     from .models import GenerateQuizRequest, GradeQuizRequest
     from .quiz_generator import generate_quiz
-    from .quiz_grader import build_quiz_attempt
+    from .quiz_grader import build_quiz_attempt, persist_attempt
 
 
 router = APIRouter(prefix="/api/quiz", tags=["quiz"])
 
-# Server-side private store: keeps correct_answer, explanation, and source_evidence out of the browser.
+# Server-side stores: keep answer keys private during quiz & allow refresh recovery of completed attempts.
 _STORE_LOCK = Lock()
 _QUIZ_ANSWER_STORE: dict[str, dict[str, Any]] = {}
 _COMPLETED_ATTEMPT_STORE: dict[str, dict[str, Any]] = {}
+_ATTEMPTS_BY_ID_STORE: dict[str, dict[str, Any]] = {}
 
 
 def sanitize_quiz_for_client(full_quiz: dict[str, Any]) -> dict[str, Any]:
@@ -57,10 +58,12 @@ def sanitize_quiz_for_client(full_quiz: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/health")
 def quiz_health() -> dict[str, object]:
-    """Return service health and whether a server-side Gemini key is configured."""
+    """Return service health and whether a server-side AI API key is configured."""
+    has_key = has_llm_api_key()
     return {
         "status": "ok",
-        "hasEnvGeminiKey": has_gemini_api_key(),
+        "hasEnvApiKey": has_key,
+        "hasEnvGeminiKey": has_key,
     }
 
 
@@ -76,7 +79,9 @@ def generate_quiz_endpoint(payload: GenerateQuizRequest) -> JSONResponse:
         note_title=payload.note_title,
         time_limit_seconds=payload.time_limit_seconds,
         api_key=payload.apiKey,
+        provider=payload.provider,
         model=payload.model,
+        base_url=payload.baseUrl,
         allow_offline_fallback=payload.allowOfflineFallback,
     )
     if result.get("ok"):
@@ -96,10 +101,12 @@ def generate_quiz_endpoint(payload: GenerateQuizRequest) -> JSONResponse:
     status_map = {
         "INSUFFICIENT_SOURCE": 422,
         "INVALID_CONFIG": 400,
+        "MODEL_NOT_FOUND": 400,
         "MISSING_API_KEY": 400,
         "INVALID_API_KEY": 401,
         "RATE_LIMIT": 429,
         "TIMEOUT": 504,
+        "API_ERROR": 502,
         "INVALID_LLM_OUTPUT": 502,
     }
     return JSONResponse(status_code=status_map.get(code, 500), content=result)
@@ -107,14 +114,26 @@ def generate_quiz_endpoint(payload: GenerateQuizRequest) -> JSONResponse:
 
 @router.post("/grade")
 def grade_quiz_endpoint(payload: GradeQuizRequest) -> JSONResponse:
-    """Grade student answers using the server-side answer key and prevent duplicate attempts."""
+    """
+    Grade student answers using the server-side answer key, persist via Member 5,
+    and prevent duplicate attempt creation.
+    """
     quiz_id = (payload.quiz_id or (payload.quiz.quiz_id if payload.quiz else None) or "").strip()
 
     with _STORE_LOCK:
-        if quiz_id and quiz_id in _COMPLETED_ATTEMPT_STORE:
-            return JSONResponse(status_code=200, content=_COMPLETED_ATTEMPT_STORE[quiz_id])
-
+        existing_attempt = _COMPLETED_ATTEMPT_STORE.get(quiz_id) if quiz_id else None
         stored_quiz = _QUIZ_ANSWER_STORE.get(quiz_id) if quiz_id else None
+
+    if existing_attempt is not None:
+        attempt = dict(existing_attempt)
+        if payload.persist and not attempt.get("persisted"):
+            save_res = persist_attempt(attempt, progress_api_url=payload.progressApiUrl)
+            attempt["persisted"] = save_res["saved"]
+            attempt["saveError"] = save_res.get("error")
+            with _STORE_LOCK:
+                _COMPLETED_ATTEMPT_STORE[quiz_id] = attempt
+                _ATTEMPTS_BY_ID_STORE[attempt["id"]] = attempt
+        return JSONResponse(status_code=200, content=attempt)
 
     if stored_quiz is not None:
         quiz_dict = stored_quiz
@@ -135,12 +154,36 @@ def grade_quiz_endpoint(payload: GradeQuizRequest) -> JSONResponse:
         config=quiz_dict["settings"],
         questions=quiz_dict["questions"],
         user_answers=payload.userAnswers,
+        quiz_id=quiz_id or quiz_dict.get("quiz_id"),
+        started_at=payload.startedAt,
     )
 
-    if quiz_id:
-        with _STORE_LOCK:
-            _COMPLETED_ATTEMPT_STORE[quiz_id] = attempt
+    if payload.persist:
+        save_res = persist_attempt(attempt, progress_api_url=payload.progressApiUrl)
+        attempt["persisted"] = save_res["saved"]
+        attempt["saveError"] = save_res.get("error")
+    else:
+        attempt["persisted"] = False
+        attempt["saveError"] = None
 
+    with _STORE_LOCK:
+        if quiz_id:
+            _COMPLETED_ATTEMPT_STORE[quiz_id] = attempt
+        _ATTEMPTS_BY_ID_STORE[attempt["id"]] = attempt
+
+    return JSONResponse(status_code=200, content=attempt)
+
+
+@router.get("/attempts/{attempt_id}")
+def get_completed_attempt(attempt_id: str) -> JSONResponse:
+    """Retrieve a completed QuizAttempt by ID so Results survives a page refresh."""
+    with _STORE_LOCK:
+        attempt = _ATTEMPTS_BY_ID_STORE.get(attempt_id.strip())
+    if attempt is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "Quiz attempt not found."},
+        )
     return JSONResponse(status_code=200, content=attempt)
 
 

@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 import time
 from typing import Any, Callable
 
 
 DEFAULT_QUESTION_SECONDS = 30
+
+
+def _utc_now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def sanitize_public_questions(questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -40,10 +49,14 @@ def create_quiz_session(
 
     public_questions = sanitize_public_questions(raw_questions)
     current_time = time.time() if now is None else float(now)
+    settings = quiz.get("settings") or {}
 
     return {
         "quiz_id": str(quiz.get("quiz_id") or "quiz-1"),
         "note_id": str(quiz.get("note_id") or "note-1"),
+        "difficulty": str(settings.get("difficulty") or "medium"),
+        "question_type": str(settings.get("question_type") or "mcq"),
+        "started_at": _utc_now_iso(),
         "questions": public_questions,
         "current_index": 0,
         "answers": {q["question_id"]: "" for q in public_questions},

@@ -6,13 +6,13 @@ from typing import Any, Callable
 from uuid import uuid4
 
 if __package__ in (None, ""):
-    from llm_client import GeminiClient, LLMClientError, has_gemini_api_key
+    from llm_client import LLMClient, LLMClientError, has_llm_api_key
     from models import DEFAULT_SECONDS_PER_QUESTION, MAX_QUESTION_COUNT, MIN_QUESTION_COUNT
     from offline_fallback import generate_offline_quiz
     from prompt_builder import build_repair_prompt, build_system_prompt, build_user_prompt
     from quiz_validator import parse_quiz_json, validate_quiz_data
 else:
-    from .llm_client import GeminiClient, LLMClientError, has_gemini_api_key
+    from .llm_client import LLMClient, LLMClientError, has_llm_api_key
     from .models import DEFAULT_SECONDS_PER_QUESTION, MAX_QUESTION_COUNT, MIN_QUESTION_COUNT
     from .offline_fallback import generate_offline_quiz
     from .prompt_builder import build_repair_prompt, build_system_prompt, build_user_prompt
@@ -104,13 +104,20 @@ def _resolve_llm_callable(
     llm_callable: LLMCallable | None,
     llm_client: Any,
     api_key: str | None,
+    provider: str | None,
     model: str | None,
+    base_url: str | None,
 ) -> LLMCallable:
     if llm_callable is not None:
         return llm_callable
     if llm_client is not None:
         return llm_client.generate
-    return GeminiClient(api_key=api_key, model=model).generate
+    return LLMClient(
+        api_key=api_key,
+        provider=provider,
+        model=model,
+        base_url=base_url,
+    ).generate
 
 
 def _call_llm_safely(
@@ -174,7 +181,7 @@ def _run_one_generation_step(
         validated_quiz["note_id"] = note_id
         return {
             "status": "success",
-            "response": {"ok": True, "mode": "gemini", "quiz": validated_quiz},
+            "response": {"ok": True, "mode": "llm", "quiz": validated_quiz},
         }
 
     return {
@@ -213,7 +220,7 @@ def _run_offline_fallback(
             "ok": True,
             "mode": "offline",
             "quiz": validation["quiz"],
-            "warning": "Generated in Offline Demo Mode (no Gemini API key provided).",
+            "warning": "Generated in Offline Demo Mode (no AI API key provided).",
         }
 
     return _error_response(
@@ -234,7 +241,9 @@ def generate_quiz(
     note_title: str = "Study Note",
     time_limit_seconds: int | None = None,
     api_key: str | None = None,
+    provider: str | None = None,
     model: str | None = None,
+    base_url: str | None = None,
     llm_client: Any = None,
     llm_callable: LLMCallable | None = None,
     allow_offline_fallback: bool = False,
@@ -271,19 +280,21 @@ def generate_quiz(
     }
 
     has_mock = llm_callable is not None or llm_client is not None
-    if not has_mock and not has_gemini_api_key(api_key):
+    if not has_mock and not has_llm_api_key(api_key, provider=provider):
         if allow_offline_fallback:
             return _run_offline_fallback(note_id, cleaned_note, requested_settings, quiz_id)
         return _error_response(
             "MISSING_API_KEY",
             (
-                "No Gemini API key entered. Enter your Gemini API key or enable "
-                "Offline Demo Mode to generate a quiz without an API key."
+                "No AI API key entered. Paste your API key (Groq, OpenAI, Gemini, etc.) "
+                "and model name, or enable Offline Demo Mode."
             ),
             can_retry=True,
         )
 
-    caller = _resolve_llm_callable(llm_callable, llm_client, api_key, model)
+    caller = _resolve_llm_callable(
+        llm_callable, llm_client, api_key, provider, model, base_url
+    )
     system_prompt = build_system_prompt()
     user_prompt = build_user_prompt(
         note_id=note_id,

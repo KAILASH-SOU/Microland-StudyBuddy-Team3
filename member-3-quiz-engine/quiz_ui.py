@@ -1,10 +1,10 @@
-"""Streamlit UI for Member 3: Screen 3 — Quiz Setup & Per-Question Quiz Runner."""
+"""Streamlit UI for Member 3: Screen 3 — Quiz Setup, Runner, & Member 4/5 Handoff."""
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import sys
-import tempfile
 from typing import Any, Callable
 
 import requests
@@ -14,8 +14,8 @@ if __package__ in (None, ""):
     _MODULE_DIR = Path(__file__).resolve().parent
     if str(_MODULE_DIR) not in sys.path:
         sys.path.insert(0, str(_MODULE_DIR))
-    from llm_client import has_gemini_api_key
-    from quiz_grader import build_quiz_attempt, save_attempt_local
+    from llm_client import PROVIDER_DEFAULTS, has_llm_api_key
+    from quiz_grader import build_quiz_attempt, persist_attempt
     from quiz_runner import (
         DEFAULT_QUESTION_SECONDS,
         advance_question,
@@ -28,8 +28,8 @@ if __package__ in (None, ""):
     )
     from quiz_setup_client import request_quiz_generation, validate_quiz_setup
 else:
-    from .llm_client import has_gemini_api_key
-    from .quiz_grader import build_quiz_attempt, save_attempt_local
+    from .llm_client import PROVIDER_DEFAULTS, has_llm_api_key
+    from .quiz_grader import build_quiz_attempt, persist_attempt
     from .quiz_runner import (
         DEFAULT_QUESTION_SECONDS,
         advance_question,
@@ -54,6 +54,7 @@ def _init_quiz_state() -> None:
         f"{_STATE_PREFIX}session": None,
         f"{_STATE_PREFIX}private_quiz": None,
         f"{_STATE_PREFIX}attempt": None,
+        f"{_STATE_PREFIX}save_error": None,
         f"{_STATE_PREFIX}is_loading": False,
         f"{_STATE_PREFIX}pending_request": None,
         f"{_STATE_PREFIX}error": None,
@@ -71,6 +72,7 @@ def _reset_quiz_state(note_id: str | None = None) -> None:
     st.session_state[f"{_STATE_PREFIX}session"] = None
     st.session_state[f"{_STATE_PREFIX}private_quiz"] = None
     st.session_state[f"{_STATE_PREFIX}attempt"] = None
+    st.session_state[f"{_STATE_PREFIX}save_error"] = None
     st.session_state[f"{_STATE_PREFIX}is_loading"] = False
     st.session_state[f"{_STATE_PREFIX}pending_request"] = None
     st.session_state[f"{_STATE_PREFIX}error"] = None
@@ -83,13 +85,50 @@ def _format_mm_ss(seconds_left: int) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-def _grade_answers(
+def _load_member4_render_results() -> Callable[[dict[str, Any]], None] | None:
+    """Load Member 4's existing render_results(attempt) without duplicating Results UI."""
+    results_path = (
+        Path(__file__).resolve().parent.parent / "member-4-results" / "results_view.py"
+    )
+    if not results_path.exists():
+        return None
+    spec = importlib.util.spec_from_file_location("member4_results_view", results_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, "render_results", None)
+
+
+def _restore_attempt_from_query_param(api_base_url: str | None) -> None:
+    """If the user refreshes on the Results page, reload the attempt by ?attempt_id=..."""
+    if not api_base_url or not hasattr(st, "query_params"):
+        return
+    attempt_id = st.query_params.get("attempt_id")
+    if not attempt_id or st.session_state.get(f"{_STATE_PREFIX}attempt") is not None:
+        return
+
+    endpoint = f"{api_base_url.rstrip('/')}/api/quiz/attempts/{attempt_id}"
+    try:
+        resp = requests.get(endpoint, timeout=10)
+        if resp.status_code == 200:
+            restored = resp.json()
+            st.session_state[f"{_STATE_PREFIX}attempt"] = restored
+            st.session_state[f"{_STATE_PREFIX}stage"] = "completed"
+            if not restored.get("persisted") and restored.get("saveError"):
+                st.session_state[f"{_STATE_PREFIX}save_error"] = restored["saveError"]
+    except requests.RequestException:
+        pass
+
+
+def _grade_and_persist_attempt(
     note: dict[str, Any],
     session: dict[str, Any],
     user_answers: dict[str, str],
     api_base_url: str | None,
+    progress_api_url: str | None,
 ) -> dict[str, Any]:
-    """Grade the completed quiz via FastAPI (using private server store) or local fallback."""
+    """Grade the quiz and persist to Member 5 without silently ignoring save errors."""
     private_quiz = st.session_state.get(f"{_STATE_PREFIX}private_quiz")
     if api_base_url:
         endpoint = f"{api_base_url.rstrip('/')}/api/quiz/grade"
@@ -101,29 +140,43 @@ def _grade_answers(
                     "quiz_id": session["quiz_id"],
                     "quiz": private_quiz,
                     "userAnswers": user_answers,
+                    "startedAt": session.get("started_at"),
+                    "persist": True,
+                    "progressApiUrl": progress_api_url,
                 },
                 timeout=15,
             )
             if resp.status_code == 200:
                 return resp.json()
-        except requests.RequestException:
-            pass
+            raise RuntimeError(f"Quiz grading service returned HTTP {resp.status_code}.")
+        except requests.RequestException as exc:
+            if private_quiz is None:
+                raise RuntimeError(
+                    "Could not reach the quiz backend to grade your answers."
+                ) from exc
 
     if private_quiz is None:
-        raise RuntimeError("Grading data unavailable because the backend could not be reached.")
+        raise RuntimeError("Grading data unavailable because the quiz backend is offline.")
 
-    return build_quiz_attempt(
+    attempt = build_quiz_attempt(
         note=note,
         config=private_quiz["settings"],
         questions=private_quiz["questions"],
         user_answers=user_answers,
+        quiz_id=session["quiz_id"],
+        started_at=session.get("started_at"),
     )
+    save_res = persist_attempt(attempt, progress_api_url=progress_api_url)
+    attempt["persisted"] = save_res["saved"]
+    attempt["saveError"] = save_res.get("error")
+    return attempt
 
 
 def _finish_quiz(
     note: dict[str, Any],
     on_complete: Callable[[dict[str, Any]], None] | None,
     api_base_url: str | None,
+    progress_api_url: str | None,
 ) -> None:
     session = st.session_state[f"{_STATE_PREFIX}session"]
     if session is None:
@@ -131,52 +184,91 @@ def _finish_quiz(
 
     attempt = complete_quiz_session(
         session,
-        lambda answers: _grade_answers(note, session, answers, api_base_url),
+        lambda answers: _grade_and_persist_attempt(
+            note, session, answers, api_base_url, progress_api_url
+        ),
     )
     st.session_state[f"{_STATE_PREFIX}attempt"] = attempt
     st.session_state[f"{_STATE_PREFIX}stage"] = "completed"
+    st.session_state[f"{_STATE_PREFIX}save_error"] = (
+        None if attempt.get("persisted") else attempt.get("saveError") or "Attempt could not be saved."
+    )
+
+    if hasattr(st, "query_params"):
+        st.query_params["attempt_id"] = attempt["id"]
 
     if on_complete is not None:
         on_complete(attempt)
-    else:
-        demo_store = Path(tempfile.gettempdir()) / "studybuddy_demo_attempts.json"
-        save_attempt_local(attempt, demo_store)
 
 
 def render_quiz_screen(
     selected_note: dict[str, Any] | None = None,
     on_complete: Callable[[dict[str, Any]], None] | None = None,
     api_base_url: str | None = None,
+    progress_api_url: str | None = None,
+    *,
+    default_api_key: str = "",
+    default_provider: str | None = None,
+    default_model: str = "",
+    default_base_url: str = "",
+    show_ai_settings: bool = True,
 ) -> dict[str, Any] | None:
-    """Render Screen 3 (Quiz Setup + Active Quiz Execution) for the selected Note."""
+    """Render Screen 3 (Quiz Setup + Active Quiz Execution + Member 4/5 Handoff)."""
     _init_quiz_state()
+    _restore_attempt_from_query_param(api_base_url)
 
     note_id = str(selected_note.get("id", "")) if isinstance(selected_note, dict) else None
-    if st.session_state[f"{_STATE_PREFIX}note_id"] != note_id:
-        _reset_quiz_state(note_id)
-
-    st.header("Quiz Setup & Quiz")
-
     stage = st.session_state[f"{_STATE_PREFIX}stage"]
+    if stage != "completed" and st.session_state[f"{_STATE_PREFIX}note_id"] != note_id:
+        _reset_quiz_state(note_id)
+        stage = "setup"
 
     if stage == "setup":
-        _render_setup_view(selected_note, api_base_url)
+        st.header("Quiz Setup & Quiz")
+        _render_setup_view(
+            selected_note,
+            api_base_url,
+            default_api_key=default_api_key,
+            default_provider=default_provider,
+            default_model=default_model,
+            default_base_url=default_base_url,
+            show_ai_settings=show_ai_settings,
+        )
         return None
 
     if stage == "active" and selected_note is not None:
-        _render_active_quiz_view(selected_note, on_complete, api_base_url)
+        st.header("Quiz Setup & Quiz")
+        _render_active_quiz_view(selected_note, on_complete, api_base_url, progress_api_url)
         return None
 
-    # Handoff confirmation when running standalone without Member 4's Results screen wired.
     attempt = st.session_state[f"{_STATE_PREFIX}attempt"]
     if attempt:
-        st.success(
-            "Quiz submitted! Attempt saved and ready for Member 4's Results screen."
-        )
-        st.info(
-            f"Completed {attempt['totalQuestions']} questions for **{attempt['noteTitle']}**."
-        )
-        if st.button("Back to Quiz Setup", type="primary"):
+        save_error = st.session_state.get(f"{_STATE_PREFIX}save_error")
+        if save_error:
+            st.error(f"Attempt was NOT saved to progress history: {save_error}")
+            if st.button("Retry Saving Attempt"):
+                retry_res = persist_attempt(attempt, progress_api_url=progress_api_url)
+                if retry_res["saved"]:
+                    attempt["persisted"] = True
+                    attempt["saveError"] = None
+                    st.session_state[f"{_STATE_PREFIX}save_error"] = None
+                    st.success("Attempt saved to progress history!")
+                    st.rerun()
+                else:
+                    st.session_state[f"{_STATE_PREFIX}save_error"] = retry_res.get("error")
+                    st.rerun()
+        else:
+            st.caption("Attempt saved to StudyBuddy progress history.")
+
+        member4_render = _load_member4_render_results()
+        if member4_render is not None:
+            member4_render(attempt)
+        else:
+            st.success("Quiz submitted and handed off for Results.")
+
+        if st.button("Take Another Quiz", type="primary"):
+            if hasattr(st, "query_params") and "attempt_id" in st.query_params:
+                del st.query_params["attempt_id"]
             _reset_quiz_state(note_id)
             st.rerun()
     return attempt
@@ -196,39 +288,103 @@ def _render_selected_note_card(note: dict[str, Any] | None) -> None:
         st.caption(f"Subject: `{subject}`")
 
 
-def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) -> None:
+def _render_setup_view(
+    note: dict[str, Any] | None,
+    api_base_url: str | None,
+    *,
+    default_api_key: str = "",
+    default_provider: str | None = None,
+    default_model: str = "",
+    default_base_url: str = "",
+    show_ai_settings: bool = True,
+) -> None:
     _render_selected_note_card(note)
 
     if st.session_state[f"{_STATE_PREFIX}error"]:
         st.error(st.session_state[f"{_STATE_PREFIX}error"])
 
     is_loading = bool(st.session_state[f"{_STATE_PREFIX}is_loading"])
+    key_already_active = has_llm_api_key(default_api_key, provider=default_provider)
 
-    with st.expander("AI Settings (Gemini API Key — Optional)", expanded=not has_gemini_api_key()):
-        if has_gemini_api_key():
-            st.info(
-                "A Gemini API key is configured in the environment. "
-                "Leave blank to use it, or enter your own key below."
+    chosen_provider = default_provider or "auto"
+    model_input = ""
+    base_url_input = ""
+    api_key_input = ""
+    allow_offline = not key_already_active
+
+    if show_ai_settings:
+        with st.expander("AI Settings (Provider, Model & API Key — Optional)", expanded=not key_already_active):
+            if key_already_active:
+                st.info(
+                    "An AI API key is already active. Leave blank to reuse it, or override below."
+                )
+            else:
+                st.info(
+                    "Paste any AI API key (Groq, OpenAI, Gemini, or Custom) and model name, "
+                    "or enable Offline Demo Mode."
+                )
+
+            provider_options = ["auto", "groq", "openai", "gemini", "custom"]
+            provider_labels = {
+                "auto": "Auto-detect from key",
+                "groq": "Groq",
+                "openai": "OpenAI",
+                "gemini": "Google Gemini",
+                "custom": "Custom (OpenAI-compatible)",
+            }
+            chosen_provider = st.selectbox(
+                "AI Provider",
+                options=provider_options,
+                format_func=lambda p: provider_labels[p],
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}provider_input",
             )
+            suggested_model = (
+                PROVIDER_DEFAULTS.get(chosen_provider, {}).get("default_model", "")
+                if chosen_provider != "auto"
+                else ""
+            )
+            model_input = st.text_input(
+                "Model Name (optional — uses active setting if blank)",
+                placeholder=suggested_model or "e.g. llama-3.3-70b-versatile, gpt-4o-mini, gemini-3.5-flash-lite",
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}model_input",
+            )
+            if chosen_provider == "custom":
+                base_url_input = st.text_input(
+                    "API Base URL (OpenAI-compatible)",
+                    placeholder="https://openrouter.ai/api/v1/chat/completions",
+                    disabled=is_loading,
+                    key=f"{_STATE_PREFIX}base_url_input",
+                )
+            api_key_input = st.text_input(
+                "API Key (optional)",
+                type="password",
+                placeholder="gsk_... / sk-... / AIza...",
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}api_key_input",
+            )
+            allow_offline = st.checkbox(
+                "Use Offline Demo Mode if no API key is provided",
+                value=not has_llm_api_key(api_key_input or default_api_key),
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}offline_toggle",
+            )
+    else:
+        if key_already_active:
+            st.caption(f"Using sidebar AI settings · Model: `{default_model or 'auto'}`")
+            allow_offline = False
         else:
             st.info(
-                "No Gemini API key found in environment. Paste your Gemini API key below, "
-                "or enable Offline Demo Mode."
+                "Enter your AI API key & model name once in the left sidebar (**AI Provider, Model & API Key**), "
+                "or enable Offline Demo Mode below."
             )
-
-        api_key_input = st.text_input(
-            "Gemini API Key (optional)",
-            type="password",
-            placeholder="AIza...",
-            disabled=is_loading,
-            key=f"{_STATE_PREFIX}api_key_input",
-        )
-        allow_offline = st.checkbox(
-            "Use Offline Demo Mode if no Gemini API key is provided",
-            value=not has_gemini_api_key(api_key_input),
-            disabled=is_loading,
-            key=f"{_STATE_PREFIX}offline_toggle",
-        )
+            allow_offline = st.checkbox(
+                "Use Offline Demo Mode (when no sidebar API key is set)",
+                value=True,
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}offline_toggle",
+            )
 
     col1, col2 = st.columns(2)
     with col1:
@@ -286,7 +442,10 @@ def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) ->
         st.session_state[f"{_STATE_PREFIX}error"] = None
         st.session_state[f"{_STATE_PREFIX}pending_request"] = {
             "config": config,
-            "api_key": api_key_input,
+            "api_key": (api_key_input or "").strip() or default_api_key.strip(),
+            "provider": default_provider if chosen_provider == "auto" else chosen_provider,
+            "model": (model_input or "").strip() or default_model.strip(),
+            "base_url": (base_url_input or "").strip() or default_base_url.strip(),
             "allow_offline": allow_offline,
         }
         st.session_state[f"{_STATE_PREFIX}is_loading"] = True
@@ -301,6 +460,9 @@ def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) ->
                 selected_note=note,
                 config=config,
                 api_key=pending.get("api_key", ""),
+                provider=pending.get("provider"),
+                model=pending.get("model"),
+                base_url=pending.get("base_url"),
                 allow_offline_fallback=bool(pending.get("allow_offline", False)),
                 api_base_url=api_base_url,
             )
@@ -339,12 +501,13 @@ def _render_question_timer(
     session: dict[str, Any],
     on_complete: Callable[[dict[str, Any]], None] | None,
     api_base_url: str | None,
+    progress_api_url: str | None,
 ) -> int:
     remaining = get_remaining_seconds(session)
     if remaining <= 0:
         outcome = handle_question_timeout(session)
         if outcome["action"] == "finish":
-            _finish_quiz(note, on_complete, api_base_url)
+            _finish_quiz(note, on_complete, api_base_url, progress_api_url)
         try:
             st.rerun(scope="app")
         except TypeError:
@@ -364,6 +527,7 @@ def _render_active_quiz_view(
     note: dict[str, Any],
     on_complete: Callable[[dict[str, Any]], None] | None,
     api_base_url: str | None,
+    progress_api_url: str | None,
 ) -> None:
     """Display one question at a time with a 30s per-question timer and no answer leakage."""
     session = st.session_state.get(f"{_STATE_PREFIX}session")
@@ -373,7 +537,7 @@ def _render_active_quiz_view(
         return
 
     if session.get("is_finished"):
-        _finish_quiz(note, on_complete, api_base_url)
+        _finish_quiz(note, on_complete, api_base_url, progress_api_url)
         st.rerun()
         return
 
@@ -391,11 +555,11 @@ def _render_active_quiz_view(
     if hasattr(st, "fragment"):
         @st.fragment(run_every=1)
         def _live_timer() -> None:
-            _render_question_timer(note, session, on_complete, api_base_url)
+            _render_question_timer(note, session, on_complete, api_base_url, progress_api_url)
 
         _live_timer()
     else:
-        _render_question_timer(note, session, on_complete, api_base_url)
+        _render_question_timer(note, session, on_complete, api_base_url, progress_api_url)
 
     st.progress((idx + 1) / total, text=f"Question {idx + 1} of {total}")
     st.markdown(f"**Topic:** `{question['topic']}` · **Type:** `{question['question_type']}`")
@@ -427,7 +591,7 @@ def _render_active_quiz_view(
         outcome = advance_question(session, expected_index=idx)
         if outcome["action"] == "finish":
             try:
-                _finish_quiz(note, on_complete, api_base_url)
+                _finish_quiz(note, on_complete, api_base_url, progress_api_url)
             except RuntimeError as exc:
                 st.session_state[f"{_STATE_PREFIX}error"] = str(exc)
         st.rerun()
@@ -458,7 +622,7 @@ def _load_sample_notes_for_standalone() -> list[dict[str, Any]]:
 
 
 def main() -> None:
-    """Standalone entrypoint for previewing Screen 3 before Member 1 & app/ wiring."""
+    """Standalone entrypoint for previewing Screen 3 + Member 4/5 integration."""
     st.set_page_config(page_title="StudyBuddy — Quiz Setup & Quiz", layout="centered")
     with st.sidebar:
         st.subheader("Standalone Preview")
@@ -471,14 +635,24 @@ def main() -> None:
         )
         selected_note = next((n for n in notes if n["title"] == selected_title), None)
 
-        use_api = st.checkbox("Use FastAPI Backend", value=True)
+        use_api = st.checkbox("Use Quiz FastAPI Backend", value=True)
         api_url = (
-            st.text_input("FastAPI URL", value="http://127.0.0.1:8000")
+            st.text_input("Quiz FastAPI URL", value="http://127.0.0.1:8000")
             if use_api
             else None
         )
+        use_progress_api = st.checkbox("Save via Member 5 Progress API", value=False)
+        progress_url = (
+            st.text_input("Progress API URL", value="http://127.0.0.1:8001")
+            if use_progress_api
+            else None
+        )
 
-    render_quiz_screen(selected_note=selected_note, api_base_url=api_url)
+    render_quiz_screen(
+        selected_note=selected_note,
+        api_base_url=api_url,
+        progress_api_url=progress_url,
+    )
 
 
 if __name__ == "__main__":
