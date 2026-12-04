@@ -72,6 +72,12 @@ def _are_questions_too_similar(first: str, second: str) -> bool:
     return (overlap / union) >= 0.85
 
 
+def _strip_markdown_markers(text: str) -> str:
+    """Remove simple inline markdown markers (** __ `) for resilient quote matching."""
+    cleaned = text.replace("**", "").replace("__", "").replace("`", "")
+    return _normalize_spaces(cleaned)
+
+
 def _evidence_exists_in_note(source_evidence: str, note_text: str) -> bool:
     """Check that source_evidence is an exact quotation from note_text."""
     evidence = source_evidence.strip()
@@ -79,7 +85,10 @@ def _evidence_exists_in_note(source_evidence: str, note_text: str) -> bool:
         return False
     if evidence in note_text:
         return True
-    return _normalize_spaces(evidence) in _normalize_spaces(note_text)
+    if _normalize_spaces(evidence) in _normalize_spaces(note_text):
+        return True
+    stripped_evidence = _strip_markdown_markers(evidence)
+    return len(stripped_evidence) >= 5 and stripped_evidence in _strip_markdown_markers(note_text)
 
 
 def parse_quiz_json(quiz_data: Any) -> tuple[dict[str, Any] | None, str | None]:

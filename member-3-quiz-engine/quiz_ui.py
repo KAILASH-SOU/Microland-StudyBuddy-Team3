@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     _MODULE_DIR = Path(__file__).resolve().parent
     if str(_MODULE_DIR) not in sys.path:
         sys.path.insert(0, str(_MODULE_DIR))
-    from llm_client import has_gemini_api_key
+    from llm_client import PROVIDER_DEFAULTS, has_llm_api_key
     from quiz_grader import build_quiz_attempt, persist_attempt
     from quiz_runner import (
         DEFAULT_QUESTION_SECONDS,
@@ -28,7 +28,7 @@ if __package__ in (None, ""):
     )
     from quiz_setup_client import request_quiz_generation, validate_quiz_setup
 else:
-    from .llm_client import has_gemini_api_key
+    from .llm_client import PROVIDER_DEFAULTS, has_llm_api_key
     from .quiz_grader import build_quiz_attempt, persist_attempt
     from .quiz_runner import (
         DEFAULT_QUESTION_SECONDS,
@@ -206,6 +206,12 @@ def render_quiz_screen(
     on_complete: Callable[[dict[str, Any]], None] | None = None,
     api_base_url: str | None = None,
     progress_api_url: str | None = None,
+    *,
+    default_api_key: str = "",
+    default_provider: str | None = None,
+    default_model: str = "",
+    default_base_url: str = "",
+    show_ai_settings: bool = True,
 ) -> dict[str, Any] | None:
     """Render Screen 3 (Quiz Setup + Active Quiz Execution + Member 4/5 Handoff)."""
     _init_quiz_state()
@@ -219,7 +225,15 @@ def render_quiz_screen(
 
     if stage == "setup":
         st.header("Quiz Setup & Quiz")
-        _render_setup_view(selected_note, api_base_url)
+        _render_setup_view(
+            selected_note,
+            api_base_url,
+            default_api_key=default_api_key,
+            default_provider=default_provider,
+            default_model=default_model,
+            default_base_url=default_base_url,
+            show_ai_settings=show_ai_settings,
+        )
         return None
 
     if stage == "active" and selected_note is not None:
@@ -274,39 +288,103 @@ def _render_selected_note_card(note: dict[str, Any] | None) -> None:
         st.caption(f"Subject: `{subject}`")
 
 
-def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) -> None:
+def _render_setup_view(
+    note: dict[str, Any] | None,
+    api_base_url: str | None,
+    *,
+    default_api_key: str = "",
+    default_provider: str | None = None,
+    default_model: str = "",
+    default_base_url: str = "",
+    show_ai_settings: bool = True,
+) -> None:
     _render_selected_note_card(note)
 
     if st.session_state[f"{_STATE_PREFIX}error"]:
         st.error(st.session_state[f"{_STATE_PREFIX}error"])
 
     is_loading = bool(st.session_state[f"{_STATE_PREFIX}is_loading"])
+    key_already_active = has_llm_api_key(default_api_key, provider=default_provider)
 
-    with st.expander("AI Settings (Gemini API Key — Optional)", expanded=not has_gemini_api_key()):
-        if has_gemini_api_key():
-            st.info(
-                "A Gemini API key is configured in the environment. "
-                "Leave blank to use it, or enter your own key below."
+    chosen_provider = default_provider or "auto"
+    model_input = ""
+    base_url_input = ""
+    api_key_input = ""
+    allow_offline = not key_already_active
+
+    if show_ai_settings:
+        with st.expander("AI Settings (Provider, Model & API Key — Optional)", expanded=not key_already_active):
+            if key_already_active:
+                st.info(
+                    "An AI API key is already active. Leave blank to reuse it, or override below."
+                )
+            else:
+                st.info(
+                    "Paste any AI API key (Groq, OpenAI, Gemini, or Custom) and model name, "
+                    "or enable Offline Demo Mode."
+                )
+
+            provider_options = ["auto", "groq", "openai", "gemini", "custom"]
+            provider_labels = {
+                "auto": "Auto-detect from key",
+                "groq": "Groq",
+                "openai": "OpenAI",
+                "gemini": "Google Gemini",
+                "custom": "Custom (OpenAI-compatible)",
+            }
+            chosen_provider = st.selectbox(
+                "AI Provider",
+                options=provider_options,
+                format_func=lambda p: provider_labels[p],
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}provider_input",
             )
+            suggested_model = (
+                PROVIDER_DEFAULTS.get(chosen_provider, {}).get("default_model", "")
+                if chosen_provider != "auto"
+                else ""
+            )
+            model_input = st.text_input(
+                "Model Name (optional — uses active setting if blank)",
+                placeholder=suggested_model or "e.g. llama-3.3-70b-versatile, gpt-4o-mini, gemini-3.5-flash-lite",
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}model_input",
+            )
+            if chosen_provider == "custom":
+                base_url_input = st.text_input(
+                    "API Base URL (OpenAI-compatible)",
+                    placeholder="https://openrouter.ai/api/v1/chat/completions",
+                    disabled=is_loading,
+                    key=f"{_STATE_PREFIX}base_url_input",
+                )
+            api_key_input = st.text_input(
+                "API Key (optional)",
+                type="password",
+                placeholder="gsk_... / sk-... / AIza...",
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}api_key_input",
+            )
+            allow_offline = st.checkbox(
+                "Use Offline Demo Mode if no API key is provided",
+                value=not has_llm_api_key(api_key_input or default_api_key),
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}offline_toggle",
+            )
+    else:
+        if key_already_active:
+            st.caption(f"Using sidebar AI settings · Model: `{default_model or 'auto'}`")
+            allow_offline = False
         else:
             st.info(
-                "No Gemini API key found in environment. Paste your Gemini API key below, "
-                "or enable Offline Demo Mode."
+                "Enter your AI API key & model name once in the left sidebar (**AI Provider, Model & API Key**), "
+                "or enable Offline Demo Mode below."
             )
-
-        api_key_input = st.text_input(
-            "Gemini API Key (optional)",
-            type="password",
-            placeholder="AIza...",
-            disabled=is_loading,
-            key=f"{_STATE_PREFIX}api_key_input",
-        )
-        allow_offline = st.checkbox(
-            "Use Offline Demo Mode if no Gemini API key is provided",
-            value=not has_gemini_api_key(api_key_input),
-            disabled=is_loading,
-            key=f"{_STATE_PREFIX}offline_toggle",
-        )
+            allow_offline = st.checkbox(
+                "Use Offline Demo Mode (when no sidebar API key is set)",
+                value=True,
+                disabled=is_loading,
+                key=f"{_STATE_PREFIX}offline_toggle",
+            )
 
     col1, col2 = st.columns(2)
     with col1:
@@ -364,7 +442,10 @@ def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) ->
         st.session_state[f"{_STATE_PREFIX}error"] = None
         st.session_state[f"{_STATE_PREFIX}pending_request"] = {
             "config": config,
-            "api_key": api_key_input,
+            "api_key": (api_key_input or "").strip() or default_api_key.strip(),
+            "provider": default_provider if chosen_provider == "auto" else chosen_provider,
+            "model": (model_input or "").strip() or default_model.strip(),
+            "base_url": (base_url_input or "").strip() or default_base_url.strip(),
             "allow_offline": allow_offline,
         }
         st.session_state[f"{_STATE_PREFIX}is_loading"] = True
@@ -379,6 +460,9 @@ def _render_setup_view(note: dict[str, Any] | None, api_base_url: str | None) ->
                 selected_note=note,
                 config=config,
                 api_key=pending.get("api_key", ""),
+                provider=pending.get("provider"),
+                model=pending.get("model"),
+                base_url=pending.get("base_url"),
                 allow_offline_fallback=bool(pending.get("allow_offline", False)),
                 api_base_url=api_base_url,
             )

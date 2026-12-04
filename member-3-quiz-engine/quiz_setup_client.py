@@ -7,13 +7,11 @@ from typing import Any
 import requests
 
 if __package__ in (None, ""):
-    from llm_client import DEFAULT_GEMINI_MODEL
     from models import DEFAULT_SECONDS_PER_QUESTION
     from quiz_generator import generate_quiz
     from quiz_runner import sanitize_public_questions
     from quiz_validator import validate_public_quiz_data, validate_quiz_data
 else:
-    from .llm_client import DEFAULT_GEMINI_MODEL
     from .models import DEFAULT_SECONDS_PER_QUESTION
     from .quiz_generator import generate_quiz
     from .quiz_runner import sanitize_public_questions
@@ -97,8 +95,8 @@ def format_ui_error(result: dict[str, Any]) -> str:
         )
     if code == "MISSING_API_KEY":
         return (
-            "No Gemini API key was provided. Paste a Gemini API key in AI Settings "
-            "or enable Offline Demo Mode."
+            "No AI API key was provided. Enter your API key (Groq, OpenAI, Gemini, etc.) "
+            "and model name in AI Settings, or enable Offline Demo Mode."
         )
     return raw_msg or "Quiz generation failed. Please try again."
 
@@ -108,6 +106,9 @@ def request_quiz_generation(
     config: dict[str, Any],
     *,
     api_key: str = "",
+    provider: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
     allow_offline_fallback: bool = False,
     api_base_url: str | None = None,
     http_post: Any = None,
@@ -132,7 +133,9 @@ def request_quiz_generation(
             "question_type": config["questionType"],
             "time_limit_seconds": int(config["timeLimitSeconds"]),
             "apiKey": api_key.strip() or None,
-            "model": DEFAULT_GEMINI_MODEL,
+            "provider": (provider or "").strip() or None,
+            "model": (model or "").strip() or None,
+            "baseUrl": (base_url or "").strip() or None,
             "allowOfflineFallback": allow_offline_fallback,
         }
         try:
@@ -197,6 +200,9 @@ def request_quiz_generation(
         note_title=note_title,
         time_limit_seconds=int(config["timeLimitSeconds"]),
         api_key=api_key.strip() or None,
+        provider=(provider or "").strip() or None,
+        model=(model or "").strip() or None,
+        base_url=(base_url or "").strip() or None,
         allow_offline_fallback=allow_offline_fallback,
     )
 

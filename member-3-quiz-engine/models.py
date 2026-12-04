@@ -119,7 +119,9 @@ class GenerateQuizRequest(BaseModel):
     question_type: QuestionTypeConfig = "mcq"
     time_limit_seconds: int | None = Field(default=None, ge=30, le=3600)
     apiKey: str | None = None
+    provider: str | None = None
     model: str | None = None
+    baseUrl: str | None = None
     allowOfflineFallback: bool = False
 
 

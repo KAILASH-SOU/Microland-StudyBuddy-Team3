@@ -15,12 +15,12 @@ if __package__ in (None, ""):
     _MODULE_DIR = Path(__file__).resolve().parent
     if str(_MODULE_DIR) not in sys.path:
         sys.path.insert(0, str(_MODULE_DIR))
-    from llm_client import has_gemini_api_key
+    from llm_client import has_llm_api_key
     from models import GenerateQuizRequest, GradeQuizRequest
     from quiz_generator import generate_quiz
     from quiz_grader import build_quiz_attempt, persist_attempt
 else:
-    from .llm_client import has_gemini_api_key
+    from .llm_client import has_llm_api_key
     from .models import GenerateQuizRequest, GradeQuizRequest
     from .quiz_generator import generate_quiz
     from .quiz_grader import build_quiz_attempt, persist_attempt
@@ -58,10 +58,12 @@ def sanitize_quiz_for_client(full_quiz: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/health")
 def quiz_health() -> dict[str, object]:
-    """Return service health and whether a server-side Gemini key is configured."""
+    """Return service health and whether a server-side AI API key is configured."""
+    has_key = has_llm_api_key()
     return {
         "status": "ok",
-        "hasEnvGeminiKey": has_gemini_api_key(),
+        "hasEnvApiKey": has_key,
+        "hasEnvGeminiKey": has_key,
     }
 
 
@@ -77,7 +79,9 @@ def generate_quiz_endpoint(payload: GenerateQuizRequest) -> JSONResponse:
         note_title=payload.note_title,
         time_limit_seconds=payload.time_limit_seconds,
         api_key=payload.apiKey,
+        provider=payload.provider,
         model=payload.model,
+        base_url=payload.baseUrl,
         allow_offline_fallback=payload.allowOfflineFallback,
     )
     if result.get("ok"):
@@ -97,10 +101,12 @@ def generate_quiz_endpoint(payload: GenerateQuizRequest) -> JSONResponse:
     status_map = {
         "INSUFFICIENT_SOURCE": 422,
         "INVALID_CONFIG": 400,
+        "MODEL_NOT_FOUND": 400,
         "MISSING_API_KEY": 400,
         "INVALID_API_KEY": 401,
         "RATE_LIMIT": 429,
         "TIMEOUT": 504,
+        "API_ERROR": 502,
         "INVALID_LLM_OUTPUT": 502,
     }
     return JSONResponse(status_code=status_map.get(code, 500), content=result)
