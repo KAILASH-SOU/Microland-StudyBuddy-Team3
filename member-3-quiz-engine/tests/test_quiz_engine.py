@@ -21,8 +21,8 @@ if str(ENGINE_DIR) not in sys.path:
 from llm_client import LLMClientError, resolve_gemini_api_key  # noqa: E402
 from prompt_builder import build_system_prompt, build_user_prompt, extract_note_topics  # noqa: E402
 from quiz_generator import generate_quiz  # noqa: E402
-from quiz_grader import build_quiz_attempt, check_student_answer, save_attempt_local  # noqa: E402
-from quiz_validator import parse_llm_quiz_response, validate_quiz_data  # noqa: E402
+from quiz_grader import build_quiz_attempt, check_student_answer, persist_attempt  # noqa: E402
+from quiz_validator import parse_quiz_json, validate_quiz_data  # noqa: E402
 
 
 def _load_note(note_id: str, title: str, subject: str, filename: str) -> dict:
@@ -152,16 +152,16 @@ class TestQuizEngine(unittest.TestCase):
         self.assertIn("source_evidence", user_prompt)
 
     def test_parse_handles_insufficient_source_and_malformed_json(self) -> None:
-        insuff = parse_llm_quiz_response('{"error": "INSUFFICIENT_SOURCE", "message": "Note too short."}')
-        self.assertTrue(insuff.get("insufficient_source"))
-        self.assertEqual(insuff["message"], "Note too short.")
+        parsed_insuff, err_insuff = parse_quiz_json(
+            '{"error": "INSUFFICIENT_SOURCE", "message": "Note too short."}'
+        )
+        self.assertIsNone(err_insuff)
+        self.assertEqual(parsed_insuff["error"], "INSUFFICIENT_SOURCE")
 
-        with self.assertRaises(ValueError):
-            parse_llm_quiz_response("")
-        with self.assertRaises(ValueError):
-            parse_llm_quiz_response("not json at all")
-        with self.assertRaises(ValueError):
-            parse_llm_quiz_response('{"wrong_key": []}')
+        for bad in ("", "not json at all", None):
+            parsed_bad, err_bad = parse_quiz_json(bad)
+            self.assertIsNone(parsed_bad)
+            self.assertIsNotNone(err_bad)
 
     def test_validation_rejects_bad_answer_empty_topic_and_duplicate_questions(self) -> None:
         note_text = (DATA_DIR / "notes_operating_systems.md").read_text(encoding="utf-8")
@@ -246,6 +246,42 @@ class TestQuizEngine(unittest.TestCase):
             self.assertFalse(offline_short["ok"])
             self.assertEqual(offline_short["code"], "INSUFFICIENT_SOURCE")
 
+    def test_generate_quiz_true_false_and_hard_difficulty_with_mock_client(self) -> None:
+        note = _load_note("note-3", "OS", "Operating Systems", "notes_operating_systems.md")
+        tf_questions = [
+            {
+                "question_id": f"q-{i + 1}",
+                "question": q["question"],
+                "question_type": "true_false",
+                "options": ["True", "False"],
+                "correct_answer": "True",
+                "explanation": q["explanation"],
+                "topic": q["topic"],
+                "difficulty": "hard",
+                "source_evidence": q["source_evidence"],
+            }
+            for i, q in enumerate(_make_os_questions(5, "mixed", "hard"))
+        ]
+        # Ensure each statement reads naturally as a True/False assertion
+        tf_questions[0]["question"] = "A process has its own address space and a PCB."
+        tf_questions[2]["question"] = "FCFS is non-preemptive and suffers the convoy effect."
+        tf_questions[4]["question"] = "Aging fixes starvation of low-priority jobs in Priority scheduling."
+
+        mock_client = _MockLLMClient([json.dumps({"questions": tf_questions})])
+        res = generate_quiz(
+            note["content"],
+            5,
+            "hard",
+            "true_false",
+            note_id=note["id"],
+            note_title=note["title"],
+            llm_client=mock_client,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["quiz"]["settings"]["difficulty"], "hard")
+        self.assertEqual(res["quiz"]["settings"]["question_type"], "true_false")
+        self.assertTrue(all(q["options"] == ["True", "False"] for q in res["quiz"]["questions"]))
+
     def test_generate_quiz_offline_all_three_sample_notes(self) -> None:
         with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=False):
             for fn, nid in [
@@ -267,6 +303,18 @@ class TestQuizEngine(unittest.TestCase):
                     self.assertTrue(res["ok"], f"Failed offline for {fn} ({q_type}): {res}")
                     self.assertEqual(res["mode"], "offline")
                     self.assertEqual(len(res["quiz"]["questions"]), 5)
+
+                res_10 = generate_quiz(
+                    sample_note["content"],
+                    10,
+                    "hard",
+                    "mcq",
+                    note_id=nid,
+                    note_title=fn,
+                    allow_offline_fallback=True,
+                )
+                self.assertTrue(res_10["ok"], f"Failed 10-question offline for {fn}: {res_10}")
+                self.assertEqual(len(res_10["quiz"]["questions"]), 10)
 
     def test_api_error_never_crashes_or_exposes_key(self) -> None:
         secret_key = "AIzaSecretTestKey12345"
@@ -318,11 +366,14 @@ class TestQuizEngine(unittest.TestCase):
         self.assertEqual(sum(v["correct"] for v in breakdown.values()), attempt["score"])
         self.assertEqual(sum(v["total"] for v in breakdown.values()), attempt["totalQuestions"])
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store_file = Path(tmpdir) / "attempts.json"
-            saved = save_attempt_local(attempt, store_file)
-            self.assertEqual(len(saved), 1)
-            self.assertEqual(saved[0]["id"], "attempt-test")
+        if (REPO_ROOT / "member-5-progress-dashboard" / "backend" / "progress_service.py").exists():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                store_file = Path(tmpdir) / "attempts.json"
+                save_res = persist_attempt(attempt, attempts_file=store_file)
+                self.assertTrue(save_res["saved"], save_res)
+                saved_rows = json.loads(store_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(saved_rows), 1)
+                self.assertEqual(saved_rows[0]["attempt_id"], "attempt-test")
 
 
 if __name__ == "__main__":
