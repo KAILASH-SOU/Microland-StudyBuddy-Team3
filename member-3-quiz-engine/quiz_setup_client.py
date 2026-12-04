@@ -4,21 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import ValidationError
 import requests
 
 if __package__ in (None, ""):
     from llm_client import DEFAULT_GEMINI_MODEL
-    from models import DEFAULT_SECONDS_PER_QUESTION, PublicQuizSchema
+    from models import DEFAULT_SECONDS_PER_QUESTION
     from quiz_generator import generate_quiz
     from quiz_runner import sanitize_public_questions
-    from quiz_validator import validate_quiz_data
+    from quiz_validator import validate_public_quiz_data, validate_quiz_data
 else:
     from .llm_client import DEFAULT_GEMINI_MODEL
-    from .models import DEFAULT_SECONDS_PER_QUESTION, PublicQuizSchema
+    from .models import DEFAULT_SECONDS_PER_QUESTION
     from .quiz_generator import generate_quiz
     from .quiz_runner import sanitize_public_questions
-    from .quiz_validator import validate_quiz_data
+    from .quiz_validator import validate_public_quiz_data, validate_quiz_data
 
 
 ALLOWED_DIFFICULTIES = ("easy", "medium", "hard")
@@ -104,38 +103,6 @@ def format_ui_error(result: dict[str, Any]) -> str:
     return raw_msg or "Quiz generation failed. Please try again."
 
 
-def _validate_public_quiz_structure(
-    quiz_payload: Any,
-    expected_count: int,
-    expected_type: str,
-) -> dict[str, Any] | None:
-    """Validate sanitized public questions returned by FastAPI (which holds answers privately)."""
-    if not isinstance(quiz_payload, dict):
-        return None
-    try:
-        validated = PublicQuizSchema.model_validate(quiz_payload)
-    except ValidationError:
-        return None
-
-    questions = validated.questions
-    if len(questions) != expected_count or len(questions) == 0:
-        return None
-    if len({q.question_id for q in questions}) != len(questions):
-        return None
-
-    for q in questions:
-        if expected_type != "mixed" and q.question_type != expected_type:
-            return None
-        if q.question_type == "mcq" and len(q.options) != 4:
-            return None
-        if q.question_type == "true_false" and q.options != ["True", "False"]:
-            return None
-        if not q.question.strip() or not q.topic.strip():
-            return None
-
-    return validated.model_dump()
-
-
 def request_quiz_generation(
     selected_note: dict[str, Any],
     config: dict[str, Any],
@@ -200,7 +167,7 @@ def request_quiz_generation(
                 "error": format_ui_error(result),
             }
 
-        public_quiz = _validate_public_quiz_structure(
+        public_quiz = validate_public_quiz_data(
             result.get("quiz"),
             expected_count=int(config["questionCount"]),
             expected_type=config["questionType"],
